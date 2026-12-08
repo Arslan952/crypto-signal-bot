@@ -33,6 +33,11 @@ jobs:
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # optional - free key from coinmarketcal.com adds coin events (listings, upgrades, unlocks)
+          COINMARKETCAL_KEY: ${{ secrets.COINMARKETCAL_KEY }}
+          LOCAL_TZ: "Asia/Karachi"
+          # optional tuning: how often the live clock message refreshes (seconds)
+          BOARD_EDIT_SEC: "20"
         run: python news_bot.py
 
       - name: Save state
