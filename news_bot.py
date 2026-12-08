@@ -134,6 +134,10 @@ SPOT_UNIVERSE_SIZE = 40
 SPOT_MIN_QUOTE_VOL = 3_000_000     # 24h USDT volume filter (liquidity)
 SPOT_CACHE_SEC = 1800
 
+# ---- Market alerts / quiet hours ----
+MARKET_ALERT_INTERVAL = 300
+QUIET_HOURS = os.environ.get("QUIET_HOURS", "")     # local hours, e.g. "2-7": alerts arrive silently
+
 RSS_FEEDS = [
     ("CoinDesk", "https://www.coindesk.com/arc/outboundfeeds/rss/"),
     ("Cointelegraph", "https://cointelegraph.com/rss"),
@@ -208,7 +212,67 @@ def split_message(msg, limit=3900):
     return chunks
 
 
-def send(msg, chat_id=None, return_id=False, silent=False):
+def quiet_now():
+    m = re.fullmatch(r"(\d{1,2})-(\d{1,2})", QUIET_HOURS.strip())
+    if not m:
+        return False
+    a, b = int(m.group(1)), int(m.group(2))
+    h = datetime.now(LOCAL_TZ).hour
+    return (a <= h < b) if a < b else (h >= a or h < b)
+
+
+def keyboard(buttons):
+    """buttons = [[(text, callback_data), ...], ...]"""
+    if not buttons:
+        return None
+    return json.dumps({"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in row] for row in buttons]})
+
+
+MENU_ROWS = [
+    ["🌍 Market", "📅 Events", "⏱ Timer"],
+    ["🔎 Entry plan", "💱 Spot", "🧩 Sectors"],
+    ["⚖️ Compare", "🧪 Backtest", "🗓 Outlook"],
+    ["📌 Signals", "📊 Stats", "❓ Help"],
+]
+
+
+def menu_markup():
+    """Permanent buttons at the bottom of the chat (Telegram 'reply keyboard')."""
+    return json.dumps({"keyboard": [[{"text": t} for t in row] for row in MENU_ROWS],
+                       "resize_keyboard": True, "is_persistent": True,
+                       "input_field_placeholder": "Tap a button or type a coin, e.g. SOL"})
+
+
+def tg_upload(method, data, files, timeout=40):
+    if not TOKEN:
+        return None
+    try:
+        r = session.post(f"https://api.telegram.org/bot{TOKEN}/{method}", data=data, files=files, timeout=timeout)
+        return r.json()
+    except Exception as e:
+        print(f"Telegram {method} upload error:", str(e)[:100])
+        return None
+
+
+def send_photo(path, caption="", chat_id=None, buttons=None):
+    chat_id = chat_id or CHAT_ID
+    data = {"chat_id": chat_id, "caption": caption[:1000]}
+    if buttons:
+        data["reply_markup"] = keyboard(buttons)
+    with open(path, "rb") as f:
+        j = tg_upload("sendPhoto", data, {"photo": f})
+    ok = bool(j and j.get("ok"))
+    if not ok:
+        print("sendPhoto failed:", (j or {}).get("description"))
+    return ok
+
+
+def send_alert(msg, chat_id=None):
+    """Signals / market alerts: silent (no sound) during your quiet hours."""
+    return send(msg, chat_id, silent=quiet_now())
+
+
+def send(msg, chat_id=None, return_id=False, silent=False, buttons=None, markup=None):
     """Send a message (auto-split). Returns True/False, or the first message_id."""
     chat_id = chat_id or CHAT_ID
     if not TOKEN or not chat_id:
@@ -217,10 +281,16 @@ def send(msg, chat_id=None, return_id=False, silent=False):
         return None if return_id else False
 
     ok, first_id = True, None
-    for chunk in split_message(msg):
+    chunks = split_message(msg)
+    for ci, chunk in enumerate(chunks):
         payload = {"chat_id": chat_id, "text": chunk, "disable_web_page_preview": "true"}
         if silent:
             payload["disable_notification"] = "true"
+        if ci == len(chunks) - 1:
+            if markup:
+                payload["reply_markup"] = markup            # persistent menu keyboard
+            elif buttons:
+                payload["reply_markup"] = keyboard(buttons)
         j = tg("sendMessage", payload)
         if not j or not j.get("ok"):
             print("Telegram send failed:", (j or {}).get("description"))
@@ -364,6 +434,8 @@ def default_state():
         "custom_events": [],         # added with /addevent
         "last_morning": "",
         "breaker_until": 0,
+        "mkt_alerts": {},            # market-alert de-duplication
+        "last_outlook": "",
     }
 
 
@@ -387,6 +459,8 @@ def save_state(state):
         state["seen"] = {k: v for k, v in state["seen"].items() if v > cutoff}
         state["event_alerts"] = {k: v for k, v in state["event_alerts"].items()
                                  if v > time.time() - 3 * 86400}
+        state["mkt_alerts"] = {k: v for k, v in state.get("mkt_alerts", {}).items()
+                               if v > time.time() - 3 * 86400}
         tmp = STATE_FILE + ".tmp"
         with open(tmp, "w") as f:
             json.dump(state, f)
@@ -1361,6 +1435,46 @@ def cluster_levels(points, tol, n_bars):
     return clusters
 
 
+def detect_patterns(closed, highs, lows, atr, price, vr):
+    """Divergence, double top/bottom, breakout, squeeze - on closed candles."""
+    out, n = [], len(closed)
+    rsi = closed["rsi"].values
+    if len(lows) >= 2:
+        (i1, p1), (i2, p2) = lows[-2], lows[-1]
+        if n - 1 - i2 <= 15 and i2 - i1 >= 5 and p2 < p1 - 0.1 * atr and rsi[i2] > rsi[i1] + 2:
+            out.append({"name": "Bullish RSI divergence", "dir": 1})
+        if abs(p2 - p1) <= 0.5 * atr and i2 - i1 >= 8 and n - 1 - i2 <= 30 and price > p2 + 0.3 * atr:
+            out.append({"name": f"Double bottom ({fmt_price((p1 + p2) / 2)})", "dir": 1})
+    if len(highs) >= 2:
+        (i1, p1), (i2, p2) = highs[-2], highs[-1]
+        if n - 1 - i2 <= 15 and i2 - i1 >= 5 and p2 > p1 + 0.1 * atr and rsi[i2] < rsi[i1] - 2:
+            out.append({"name": "Bearish RSI divergence", "dir": -1})
+        if abs(p2 - p1) <= 0.5 * atr and i2 - i1 >= 8 and n - 1 - i2 <= 30 and price < p2 - 0.3 * atr:
+            out.append({"name": f"Double top ({fmt_price((p1 + p2) / 2)})", "dir": -1})
+    hh20 = closed["high"].iloc[-21:-1].max()
+    ll20 = closed["low"].iloc[-21:-1].min()
+    last = closed["close"].iloc[-1]
+    if last > hh20 and (vr or 0) >= 1.3:
+        out.append({"name": "Breakout above 20-bar high on volume", "dir": 1})
+    elif last < ll20 and (vr or 0) >= 1.3:
+        out.append({"name": "Breakdown below 20-bar low on volume", "dir": -1})
+    w = ((closed["bb_up"] - closed["bb_lo"]) / closed["bb_mid"]).iloc[-100:].dropna()
+    if len(w) >= 50 and w.iloc[-1] <= np.percentile(w, 15):
+        out.append({"name": "Volatility squeeze (big move building)", "dir": 0})
+    return out
+
+
+def liquidity_pools(highs, lows, atr, price):
+    """Equal highs / equal lows = clusters of stop orders that price tends to sweep."""
+    def pools(points, above):
+        cl = cluster_levels(points, 0.35 * atr, 1)
+        res = [(c["price"], c["touches"]) for c in cl
+               if c["touches"] >= 2 and ((c["price"] > price) if above else (c["price"] < price))
+               and abs(c["price"] - price) <= 10 * atr]
+        return sorted(res, key=lambda x: abs(x[0] - price))[:2]
+    return pools(list(highs), True), pools(list(lows), False)
+
+
 def tf_snapshot(df):
     """Everything we need to know about one timeframe (last CLOSED candle + live price)."""
     if df is None or len(df) < 60:
@@ -1394,6 +1508,8 @@ def tf_snapshot(df):
         "swing_hi": float(closed["high"].iloc[-30:].max()), "swing_lo": float(closed["low"].iloc[-30:].min()),
         "last_pivot_hi": highs[-1][1] if highs else None, "last_pivot_lo": lows[-1][1] if lows else None,
     }
+    s["patterns"] = detect_patterns(closed, highs, lows, atr, s["price"], s["vr"])
+    s["pools_up"], s["pools_dn"] = liquidity_pools(highs, lows, atr, s["price"])
     sc = 0.0
     sc += 1 if s["ema21"] > s["ema50"] else -1
     sc += 1 if s["price"] > s["ema50"] else -1
@@ -1619,6 +1735,17 @@ def score_plan(plan, side, snaps, ctx, style):
     elif zs > 0:
         pts += 2
 
+    pat_pts = 0
+    for tf in {style["entry_tf"], style["bias_tf"]}:
+        for pt in snaps[tf].get("patterns", []):
+            if pt["dir"] * d > 0:
+                pat_pts += 4
+                why.append(f"{pt['name']} on {tf}")
+            elif pt["dir"] * d < 0:
+                pat_pts -= 4
+                warn.append(f"{pt['name']} on {tf} (against this trade)")
+    pts += max(-8, min(6, pat_pts))
+
     ev = ctx.get("events") or []
     if ev:
         warn.append(f"{short_title(ev[0]['title'])} in {fmt_countdown(ev[0]['ts'] - time.time(), False)} - expect a spike")
@@ -1803,7 +1930,17 @@ def build_ctx(coin, snaps):
             btc_bias = bs["bias"] if bs else None
         except Exception:
             pass
+    ftrend = None
+    try:
+        hist = exchange.fetch_funding_rate_history(f"{coin}/USDT:USDT", limit=12)
+        rates = [safe_float(x.get("fundingRate")) for x in hist if x.get("fundingRate") is not None]
+        if len(rates) >= 6:
+            a, b = float(np.mean(rates[-3:])), float(np.mean(rates[-6:-3]))
+            ftrend = "rising" if a > b + 0.00005 else "falling" if a < b - 0.00005 else "flat"
+    except Exception:
+        pass
     return {"coin": coin, "funding": deriv.get("funding"), "oi_change": deriv.get("oi_change"),
+            "funding_trend": ftrend,
             "news_score": news["score"], "news_items": news["items"], "fng": FNG["value"],
             "btc_bias": btc_bias, "events": events_within(EVENTS, 6, min_impact=3)}
 
@@ -1920,9 +2057,24 @@ def format_analysis(res):
     if p["warn"]:
         L += ["", "⚠️ RISKS"] + [f"• {w}" for w in p["warn"][:6]]
 
+    pats, seen_p = [], set()
+    for tf in (p["entry_tf"], p["bias_tf"], "1d"):
+        for pt in snaps[tf].get("patterns", []):
+            if (tf, pt["name"]) not in seen_p:
+                seen_p.add((tf, pt["name"]))
+                pats.append(f"• {tf}: {pt['name']}")
+    if pats:
+        L += ["", "🔍 PATTERNS"] + pats[:5]
+    pe = snaps[p["entry_tf"]]
+    mags = [f"above {fmt_price(x)} (equal highs x{t})" for x, t in pe["pools_up"]] + \
+           [f"below {fmt_price(x)} (equal lows x{t})" for x, t in pe["pools_dn"]]
+    if mags:
+        L += ["", "🧲 LIQUIDITY MAGNETS (stop clusters price often sweeps)"] + [f"• {m}" for m in mags]
+
     fund = ctx.get("funding")
+    ft = f" ({ctx['funding_trend']})" if ctx.get("funding_trend") else ""
     L += ["", "🌐 CONTEXT",
-          f"Funding {fmt_pct(None if fund is None else fund * 100, 4)} | OI 15m {fmt_pct(ctx.get('oi_change'), 1)} | "
+          f"Funding {fmt_pct(None if fund is None else fund * 100, 4)}{ft} | OI 15m {fmt_pct(ctx.get('oi_change'), 1)} | "
           f"Fear&Greed {ctx['fng'] if ctx['fng'] is not None else 'N/A'}",
           f"News score {ctx['news_score']:+.1f}" + (f" | {ctx['news_items'][0]['title'][:90]}" if ctx["news_items"] else "")]
     soon = events_within(EVENTS, 48, min_impact=3)
@@ -2089,7 +2241,7 @@ def spot_features(df, btc_df):
     return {"price": price, "score": score, "action": action, "verdict": verdict,
             "tranches": tranches, "invalid": invalid, "targets": targets,
             "why": why[:4], "warn": warn[:3], "rsi": rsi, "dd": dd, "ret7": ret7, "ret30": ret30,
-            "btc30": btc30, "rs30": rs30, "atr_pct": atr_pct, "ema21": ema21, "dist21": dist21}
+            "btc30": btc30, "rs30": rs30, "above50": price > ema50, "above200": price > ema200, "atr_pct": atr_pct, "ema21": ema21, "dist21": dist21}
 
 
 def spot_universe():
@@ -2147,7 +2299,10 @@ def run_spot_scan(force=False):
     regime = None
     if btc_df is not None:
         regime = tf_snapshot(btc_df)
-    data = {"rows": sorted(rows, key=lambda r: -r["score"]), "regime": regime,
+    btc7 = None
+    if btc_df is not None and len(btc_df) > 10:
+        btc7 = pct(float(btc_df["close"].iloc[-1]), float(btc_df["close"].iloc[-8]))
+    data = {"rows": sorted(rows, key=lambda r: -r["score"]), "regime": regime, "btc7": btc7,
             "scanned": len(rows), "ts": time.time()}
     SPOT_CACHE.update({"ts": time.time(), "data": data})
     return data
@@ -2469,7 +2624,7 @@ def send_signal(state, coin, side, score, why, m, df, news, deriv, btc_1h):
     fng_txt = f"{FNG['value']} ({FNG['label']})" if FNG["value"] is not None else "N/A"
     htf = HTF.get(coin)
 
-    send(
+    send_alert(
         f"{side_emoji(side)} {side} SIGNAL - {coin}/USDT\n"
         f"News + Market Mover | Score {score}/13\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
@@ -2518,7 +2673,7 @@ def send_watch_alerts(state, items, metrics):
 
             m = metrics.get(coin) or {}
             direction = "BULLISH" if it["score"] > 0 else "BEARISH"
-            send(
+            send_alert(
                 f"👀 HIGH-IMPACT NEWS - {coin} ({direction})\n"
                 f"━━━━━━━━━━━━━━━━━━━━\n"
                 f"{it['title'][:200]}\n"
@@ -2678,6 +2833,572 @@ def format_active(state):
 
 
 # ============================================================
+# EXTRA ANALYSIS TOOLS  (/market /sectors /compare /heat /backtest /chart /outlook + market alerts)
+# ============================================================
+
+SECTORS = {
+    "Majors": ["BTC", "ETH", "BNB", "XRP", "TRX", "LTC", "BCH"],
+    "Layer-1": ["SOL", "ADA", "AVAX", "DOT", "NEAR", "APT", "SUI", "SEI", "TON", "ATOM", "ICP", "HBAR", "INJ", "ALGO", "TIA", "KAS"],
+    "Layer-2": ["ARB", "OP", "POL", "MATIC", "STRK", "IMX", "MNT", "ZK"],
+    "DeFi": ["UNI", "AAVE", "LINK", "MKR", "CRV", "LDO", "JUP", "ONDO", "ENA", "PENDLE", "DYDX", "COMP", "SNX", "HYPE"],
+    "Memes": ["DOGE", "SHIB", "PEPE", "WIF", "BONK", "FLOKI", "TRUMP", "PENGU", "POPCAT", "BRETT"],
+    "AI / Data": ["TAO", "FET", "RENDER", "WLD", "AR", "GRT", "VIRTUAL", "ARKM", "AI16Z"],
+    "Legacy / Infra": ["FIL", "THETA", "QNT", "VET", "XLM", "ETC", "EOS", "STX"],
+}
+COIN_SECTOR = {c: s for s, cs in SECTORS.items() for c in cs}
+
+
+def norm_coin(text):
+    return (text or "").upper().replace("/USDT", "").replace("-USDT", "").replace("USDT", "").strip() or (text or "").upper()
+
+
+def trend_icon(label):
+    return {"BULLISH": "🟢", "BEARISH": "🔴"}.get(label, "⚪")
+
+
+def macd_arrow(s):
+    return "↑" if s["macd_hist"] > s["macd_prev"] else "↓"
+
+
+# ---------------- /market ----------------
+
+def fetch_dominance():
+    try:
+        j = session.get("https://api.coingecko.com/api/v3/global", timeout=10).json()["data"]
+        return {"btc": j["market_cap_percentage"]["btc"], "eth": j["market_cap_percentage"].get("eth"),
+                "mcap_ch24": j.get("market_cap_change_percentage_24h_usd")}
+    except Exception as e:
+        print("dominance:", str(e)[:80])
+        return None
+
+
+def format_market():
+    data = run_spot_scan()
+    rows = data["rows"]
+    L = ["🌍 MARKET OVERVIEW", "━━━━━━━━━━━━━━━━━━━━", now_utc(), ""]
+
+    snaps = {}
+    for tf in ("1d", "4h", "1h"):
+        try:
+            snaps[tf] = tf_snapshot(get_df_cached("BTC/USDT", tf, 300, ttl=300))
+        except Exception:
+            snaps[tf] = None
+    L.append("₿ BTC TREND")
+    for tf in ("1d", "4h", "1h"):
+        s = snaps[tf]
+        if s:
+            L.append(f"{tf.upper():>3} {trend_icon(s['label'])} {s['label']:<8} {s['bias']:+.1f} | RSI {s['rsi']:.0f} | {s['structure']}")
+    if snaps["1d"]:
+        L.append(f"Price {fmt_price(snaps['1d']['price'])} | daily EMA50 {fmt_price(snaps['1d']['ema50'])} | EMA200 {fmt_price(snaps['1d']['ema200'])}")
+
+    dom = fetch_dominance()
+    if dom:
+        L += ["", f"👑 BTC dominance {dom['btc']:.1f}%" + (f" | ETH {dom['eth']:.1f}%" if dom.get("eth") else "")
+              + (f" | total market cap 24h {dom['mcap_ch24']:+.1f}%" if dom.get("mcap_ch24") is not None else "")]
+
+    alts = [r for r in rows if r["coin"] not in ("BTC",)]
+    if alts:
+        b50 = sum(1 for r in alts if r.get("above50")) / len(alts) * 100
+        b200 = sum(1 for r in alts if r.get("above200")) / len(alts) * 100
+        btc7 = data.get("btc7")
+        beat = (sum(1 for r in alts if btc7 is not None and r["ret7"] is not None and r["ret7"] > btc7) / len(alts) * 100) if btc7 is not None else None
+        L += ["", f"📊 BREADTH ({len(alts)} liquid alts)",
+              f"Above daily EMA50: {b50:.0f}% | above EMA200: {b200:.0f}%"]
+        if beat is not None:
+            L.append(f"Beating BTC over 7d: {beat:.0f}%  ({'alts leading' if beat >= 60 else 'BTC leading' if beat <= 35 else 'mixed'})")
+        top = sorted([r for r in alts if r["ret7"] is not None], key=lambda r: -r["ret7"])
+        if top:
+            L.append("7d leaders: " + ", ".join(f"{r['coin']} {r['ret7']:+.0f}%" for r in top[:4]))
+            L.append("7d laggards: " + ", ".join(f"{r['coin']} {r['ret7']:+.0f}%" for r in top[-4:][::-1]))
+    else:
+        b50 = beat = None
+
+    fr = [(c, d.get("funding")) for c, d in DERIV.items() if d.get("funding") is not None]
+    if fr:
+        avg = sum(f for _, f in fr) / len(fr)
+        hot = [c for c, f in fr if f > 0.0006]
+        cold = [c for c, f in fr if f < -0.0006]
+        L += ["", f"💸 FUNDING avg {avg * 100:+.4f}%" + (f" | crowded longs: {', '.join(hot)}" if hot else "")
+              + (f" | crowded shorts: {', '.join(cold)}" if cold else "")]
+    if FNG["value"] is not None:
+        L.append(f"😱 Fear & Greed {FNG['value']} ({FNG['label']})")
+
+    d1 = snaps["1d"]
+    L.append("")
+    if d1 and d1["label"] == "BULLISH" and (b50 is None or b50 >= 55):
+        L.append("🧭 VERDICT: RISK-ON. Trend and breadth agree - look for long pullbacks; alts are tradeable.")
+    elif d1 and d1["label"] == "BEARISH" and (b50 is None or b50 < 40):
+        L.append("🧭 VERDICT: RISK-OFF. Weak trend and weak breadth - avoid alt longs, trade small or stay flat.")
+    else:
+        L.append("🧭 VERDICT: MIXED. Be selective - majors with clear levels only, smaller size on alts.")
+    if beat is not None and d1 and d1["label"] != "BEARISH":
+        if beat >= 60:
+            L.append("Alts are outperforming BTC - alt setups have a tailwind.")
+        elif beat <= 35:
+            L.append("BTC is leading and alts lag - alt rallies tend to fade.")
+    L.append("Sectors: /sectors | Coin plan: /entry COIN")
+    return "\n".join(L)
+
+
+# ---------------- /sectors ----------------
+
+def format_sectors():
+    data = run_spot_scan()
+    groups = {}
+    for r in data["rows"]:
+        groups.setdefault(COIN_SECTOR.get(r["coin"], "Other"), []).append(r)
+    stats = []
+    for name, rs in groups.items():
+        if len(rs) < 2:
+            continue
+        r7 = [r["ret7"] for r in rs if r["ret7"] is not None]
+        r30 = [r["ret30"] for r in rs if r["ret30"] is not None]
+        stats.append({"name": name, "n": len(rs), "r7": sum(r7) / len(r7) if r7 else 0,
+                      "r30": sum(r30) / len(r30) if r30 else 0,
+                      "score": sum(r["score"] for r in rs) / len(rs),
+                      "best": max(rs, key=lambda r: r["score"])})
+    if not stats:
+        return "Not enough sector data right now. Try again in a minute."
+    stats.sort(key=lambda s: -s["r7"])
+    L = ["🧩 SECTOR STRENGTH (daily data, liquid OKX coins)", "━━━━━━━━━━━━━━━━━━━━", now_utc(), ""]
+    for i, s in enumerate(stats):
+        tag = "🔥 leading" if i == 0 else "🧊 lagging" if i == len(stats) - 1 else ""
+        L.append(f"{s['name']} ({s['n']} coins) {tag}")
+        L.append(f"   7d {s['r7']:+.1f}% | 30d {s['r30']:+.1f}% | avg spot score {s['score']:.0f} | best: {s['best']['coin']} ({s['best']['score']})")
+    L += ["", f"Money rotates by sector: focus your search in {stats[0]['name']} (leader) and watch whether "
+              f"{stats[1]['name'] if len(stats) > 1 else stats[0]['name']} turns up next.",
+          "Then run /entry on the best coin of that sector."]
+    return "\n".join(L)
+
+
+# ---------------- /compare ----------------
+
+def cmd_compare(chat_id, args):
+    coins = []
+    for a in args:
+        c = norm_coin(a)
+        if c and c not in coins:
+            coins.append(c)
+    coins = coins[:4]
+    if len(coins) < 2:
+        send("Usage: /compare SOL ETH   (2 to 4 coins)", chat_id)
+        return
+    typing(chat_id)
+    send(f"🔎 Comparing {', '.join(coins)} ...", chat_id, silent=True)
+    out = []
+    for c in coins:
+        res = analyze_coin(c)
+        if "error" in res:
+            send(f"⚠️ {c}: {res['error']}", chat_id)
+            continue
+        out.append(res)
+    if len(out) < 2:
+        return
+    L = ["⚖️ COIN COMPARISON", "━━━━━━━━━━━━━━━━━━━━"]
+    for res in out:
+        s, p, sp = res["snaps"], res["primary"], res.get("spot")
+        L.append(f"{res['coin']}  {fmt_price(s['1h']['price'])}")
+        L.append("  " + " | ".join(f"{tf.upper()} {trend_icon(s[tf]['label'])}{s[tf]['bias']:+.1f}" for tf in ("1d", "4h", "1h", "15m")))
+        L.append(f"  Best plan: {p['style']} {p['side']} ({p['entry_tf']}) conf {p['conf']} ({p['grade'].split()[0]}) | R:R 1:{p['rr'][1]:.1f}"
+                 f" | {'ACTIVE' if p['now'] else 'wait ' + format(p['dist_pct'], '.1f') + '% away'}")
+        if sp:
+            L.append(f"  Spot: score {sp['score']}/100 {sp['verdict']} | 30d vs BTC {fmt_pct(sp['rs30'], 1)}")
+        L.append("")
+    best_trade = max(out, key=lambda r: r["primary"]["conf"])
+    runner = sorted(out, key=lambda r: -r["primary"]["conf"])[1]["primary"]["conf"]
+    L.append(f"🏆 Best trade setup now: {best_trade['coin']} (confidence {best_trade['primary']['conf']})"
+             + ("  - close call, margin is small" if best_trade["primary"]["conf"] - runner < 8 else ""))
+    spots = [r for r in out if r.get("spot")]
+    if spots:
+        bs = max(spots, key=lambda r: r["spot"]["score"])
+        L.append(f"💱 Best for spot accumulation: {bs['coin']} (score {bs['spot']['score']})")
+    L.append("Details: /entry COIN")
+    send("\n".join(L), chat_id, buttons=[[(f"🔎 {r['coin']}", f"entry:{r['coin']}") for r in out]])
+
+
+# ---------------- /heat ----------------
+
+def format_heat(coin):
+    coin = norm_coin(coin)
+    if not coin_exists(coin):
+        return f"{coin}/USDT was not found on OKX spot."
+    sym = f"{coin}/USDT"
+    L = [f"🌡 {coin} MULTI-TIMEFRAME HEAT MAP", "━━━━━━━━━━━━━━━━━━━━",
+         "TF   trend      score  RSI  MACD  vs EMA50   structure"]
+    score_sum, n = 0.0, 0
+    for tf, bars in (("15m", 300), ("1h", 300), ("4h", 300), ("1d", 300), ("1w", 150)):
+        try:
+            s = tf_snapshot(get_df_cached(sym, tf, bars, ttl=120))
+        except Exception:
+            s = None
+        if not s:
+            L.append(f"{tf.upper():<4} n/a")
+            continue
+        weight = {"15m": 0.5, "1h": 1, "4h": 1.5, "1d": 2, "1w": 1.5}[tf]
+        score_sum += s["bias"] * weight
+        n += weight
+        L.append(f"{tf.upper():<4} {trend_icon(s['label'])} {s['label']:<8} {s['bias']:+4.1f}  {s['rsi']:>3.0f}   {macd_arrow(s)}   "
+                 f"{pct(s['price'], s['ema50']):+6.1f}%   {s['structure']}")
+    if n:
+        avg = score_sum / n
+        word = "STRONGLY BULLISH" if avg >= 3 else "BULLISH" if avg >= 1.5 else "STRONGLY BEARISH" if avg <= -3 else "BEARISH" if avg <= -1.5 else "MIXED / RANGE"
+        L += ["", f"Overall (higher timeframes weigh more): {word} ({avg:+.1f})",
+              "Agreement across timeframes = cleaner trade. Disagreement = wait or trade smaller."]
+    return "\n".join(L)
+
+
+# ---------------- /backtest ----------------
+
+def backtest_rule(df, side, rule, rr=2.0, atr_mult=1.5, horizon=40):
+    """Simulate a price/volume rule. Fees included. Stop is checked before target in the same candle."""
+    d = 1 if side == "LONG" else -1
+    n = len(df)
+    if n < 120:
+        return None
+    o, h, l, c = (df[k].values for k in ("open", "high", "low", "close"))
+    e21, e50, atr = df["ema21"].values, df["ema50"].values, df["atr"].values
+    h20 = df["high"].rolling(20).max().shift(1).values
+    l20 = df["low"].rolling(20).min().shift(1).values
+    volr = (df["volume"] / df["vol_ma"].shift(1)).values
+    rs, tp_hits, sl_hits, i = [], 0, 0, 60
+    while i < n - 2:
+        a = atr[i]
+        if not a or np.isnan(a):
+            i += 1
+            continue
+        if rule == "pullback":
+            if d == 1:
+                cond = e21[i] > e50[i] and c[i] > e50[i] and l[i] <= e21[i] + 0.1 * a and c[i] > e21[i] and c[i] > o[i]
+            else:
+                cond = e21[i] < e50[i] and c[i] < e50[i] and h[i] >= e21[i] - 0.1 * a and c[i] < e21[i] and c[i] < o[i]
+        else:
+            v = volr[i] if not np.isnan(volr[i]) else 0
+            if d == 1:
+                cond = (not np.isnan(h20[i])) and c[i] > h20[i] and v >= 1.5 and c[i] > e50[i]
+            else:
+                cond = (not np.isnan(l20[i])) and c[i] < l20[i] and v >= 1.5 and c[i] < e50[i]
+        if not cond:
+            i += 1
+            continue
+        entry, risk = c[i], atr_mult * a
+        sl, tp = entry - d * risk, entry + d * risk * rr
+        end, outcome, exit_j = min(i + horizon, n - 2), None, min(i + horizon, n - 2)
+        for j in range(i + 1, end + 1):
+            hit_sl = (l[j] <= sl) if d == 1 else (h[j] >= sl)
+            hit_tp = (h[j] >= tp) if d == 1 else (l[j] <= tp)
+            if hit_sl:
+                outcome, exit_j = -1.0, j
+                sl_hits += 1
+                break
+            if hit_tp:
+                outcome, exit_j = rr, j
+                tp_hits += 1
+                break
+        if outcome is None:
+            outcome = (c[end] - entry) * d / risk
+        outcome -= 2 * FEE_RATE * entry / risk
+        rs.append(float(outcome))
+        i = exit_j + 3
+    if not rs:
+        return None
+    eq = np.cumsum(rs)
+    dd = float(np.max(np.maximum.accumulate(eq) - eq)) if len(eq) else 0.0
+    return {"n": len(rs), "tp": tp_hits, "sl": sl_hits, "to": len(rs) - tp_hits - sl_hits,
+            "winrate": tp_hits / len(rs) * 100, "avg_r": float(np.mean(rs)), "total_r": float(sum(rs)),
+            "max_dd": dd, "rs": rs}
+
+
+def edge_word(bt):
+    if bt["n"] >= 30 and bt["avg_r"] >= 0.15:
+        return "✅ positive"
+    if bt["n"] >= 15 and bt["avg_r"] > 0:
+        return "🟡 weak"
+    if bt["n"] < 15:
+        return "❔ too few trades"
+    return "❌ none"
+
+
+def bt_line(label, bt):
+    if not bt:
+        return f"{label}: no trades"
+    return (f"{label}: {bt['n']} trades | TP {bt['winrate']:.0f}% SL {bt['sl'] / bt['n'] * 100:.0f}% | "
+            f"avg {bt['avg_r']:+.2f}R | total {bt['total_r']:+.1f}R | max drawdown {bt['max_dd']:.1f}R | edge {edge_word(bt)}")
+
+
+def format_backtest(coin, tf):
+    coin = norm_coin(coin)
+    if tf not in ("15m", "1h", "4h", "1d"):
+        tf = "1h"
+    if not coin_exists(coin):
+        return f"{coin}/USDT was not found on OKX spot."
+    df = add_indicators(get_df_deep(f"{coin}/USDT", tf, pages=3))
+    days = len(df) * tf_seconds(tf) / 86400
+    L = [f"🧪 BACKTEST {coin}/USDT {tf}", "━━━━━━━━━━━━━━━━━━━━",
+         f"{len(df)} candles = about {days:.0f} days | fees included | stop checked first in a candle", "",
+         "RULE 1 - Trend pullback (bounce off EMA21 in a trend), stop 1.5 ATR"]
+    for side in ("LONG", "SHORT"):
+        for rr in (1.5, 2.0, 3.0):
+            L.append(bt_line(f"{side} {rr}R", backtest_rule(df, side, "pullback", rr)))
+    L += ["", "RULE 2 - Breakout (close beyond 20-bar range with volume >=1.5x), stop 1.5 ATR"]
+    for side in ("LONG", "SHORT"):
+        L.append(bt_line(f"{side} 2R", backtest_rule(df, side, "breakout", 2.0)))
+    L += ["", "How to read: avg R above +0.15 with 30+ trades = a real edge on this coin/timeframe. "
+          "Below that, treat the rule as unproven here.",
+          "Limits: tests price/volume rules only (news cannot be replayed). The past is not a promise."]
+    return "\n".join(L)
+
+
+def format_backtest_all(tf):
+    tf = tf if tf in ("15m", "1h", "4h") else "1h"
+    agg = {"pullback": [], "breakout": []}
+    per = []
+    for coin in COINS:
+        try:
+            df = add_indicators(get_df_deep(f"{coin}/USDT", tf, pages=3))
+        except Exception:
+            continue
+        for rule in ("pullback", "breakout"):
+            for side in ("LONG", "SHORT"):
+                bt = backtest_rule(df, side, rule, 2.0)
+                if bt:
+                    agg[rule] += bt["rs"]
+                    per.append((coin, rule, side, bt))
+    if not per:
+        return "Could not load enough history right now."
+    L = [f"🧪 BACKTEST - all {len(COINS)} watched coins, {tf}, 2R target, fees included", "━━━━━━━━━━━━━━━━━━━━"]
+    for rule, name in (("pullback", "Trend pullback"), ("breakout", "Breakout + volume")):
+        rs = agg[rule]
+        if rs:
+            eq = np.cumsum(rs)
+            dd = float(np.max(np.maximum.accumulate(eq) - eq))
+            L.append(f"{name}: {len(rs)} trades | avg {np.mean(rs):+.2f}R | total {sum(rs):+.1f}R | win(R>0) {sum(1 for r in rs if r > 0) / len(rs) * 100:.0f}% | max DD {dd:.1f}R")
+    ranked = sorted([p for p in per if p[3]["n"] >= 8], key=lambda p: -p[3]["avg_r"])
+    if ranked:
+        L += ["", "Best combos: " + "; ".join(f"{c} {s} {r[:4]} {b['avg_r']:+.2f}R (n={b['n']})" for c, r, s, b in ranked[:4]),
+              "Worst combos: " + "; ".join(f"{c} {s} {r[:4]} {b['avg_r']:+.2f}R (n={b['n']})" for c, r, s, b in ranked[-3:])]
+    L += ["", "Positive average R across many coins is a good sign; if it is near zero or negative, "
+          "do not rely on that rule alone. News is not included in this test."]
+    return "\n".join(L)
+
+
+def cmd_backtest(chat_id, args):
+    args = [a for a in args]
+    tf = next((a.lower() for a in args if a.lower() in ("15m", "1h", "4h", "1d")), "1h")
+    names = [a for a in args if a.lower() not in ("15m", "1h", "4h", "1d")]
+    typing(chat_id)
+    if names and names[0].lower() == "all":
+        send(f"🧪 Back-testing {len(COINS)} coins on {tf} (about 30-60 s) ...", chat_id, silent=True)
+        send(format_backtest_all(tf), chat_id)
+        return
+    coin = norm_coin(names[0]) if names else "BTC"
+    send(f"🧪 Back-testing {coin} on {tf} ...", chat_id, silent=True)
+    try:
+        send(format_backtest(coin, tf), chat_id, buttons=[[("🔎 Entry plan", f"entry:{coin}"), ("🌡 Heat map", f"heat:{coin}")]])
+    except Exception as e:
+        send(f"⚠️ Backtest failed: {str(e)[:100]}", chat_id)
+
+
+# ---------------- /chart ----------------
+
+def make_chart(res, plan, path):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    tf = plan["entry_tf"]
+    df = res["dfs"][tf].iloc[-75:].reset_index(drop=True)
+    snap = res["snaps"][tf]
+    x = np.arange(len(df))
+    up = (df["close"] >= df["open"]).values
+    cols = ["#26a69a" if u else "#ef5350" for u in up]
+    price = snap["price"]
+
+    lo = min(df["low"].min(), plan["sl"])
+    hi = max(df["high"].max(), plan["tps"][1])
+    pad = (hi - lo) * 0.07
+    lo, hi = lo - pad, hi + pad
+    span = hi - lo
+
+    fig, ax = plt.subplots(figsize=(10, 6), dpi=110)
+    fig.patch.set_facecolor("#10141c")
+    ax.set_facecolor("#10141c")
+    ax.vlines(x, df["low"], df["high"], colors=cols, linewidth=1)
+    body = (df["close"] - df["open"]).abs().clip(lower=price * 1e-5)
+    ax.bar(x, body, bottom=np.minimum(df["open"], df["close"]), color=cols, width=0.62)
+    ax.plot(x, df["ema21"], color="#ffb300", linewidth=1.1, label="EMA21")
+    ax.plot(x, df["ema50"], color="#29b6f6", linewidth=1.1, label="EMA50")
+
+    ax.axhspan(plan["zone_lo"], plan["zone_hi"], color="#2962ff", alpha=0.28)
+    ax.axhline(plan["sl"], color="#ef5350", linestyle="--", linewidth=1)
+    for tp in plan["tps"]:
+        if tp <= hi:
+            ax.axhline(tp, color="#66bb6a", linestyle=":", linewidth=1)
+    ax.axhline(price, color="#e0e0e0", linewidth=0.7, alpha=0.6)
+    for lv in snap["levels"]:
+        if lo <= lv["price"] <= hi and lv["touches"] >= 2:
+            ax.axhline(lv["price"], color="#9e9e9e", linewidth=0.6, alpha=0.45)
+            ax.text(0, lv["price"], f"{fmt_price(lv['price'])} x{lv['touches']}", color="#9e9e9e", fontsize=7, va="bottom")
+
+    # right-hand labels, spread out so they never overlap
+    labels = [(price, f"now {fmt_price(price)}", "#e0e0e0"),
+              ((plan["zone_lo"] + plan["zone_hi"]) / 2,
+               f"ENTRY {fmt_price(plan['zone_lo'])}-{fmt_price(plan['zone_hi'])}", "#82b1ff"),
+              (plan["sl"], f"SL {fmt_price(plan['sl'])}", "#ef5350")]
+    labels += [(tp, f"TP{i} {fmt_price(tp)}", "#66bb6a") for i, tp in enumerate(plan["tps"], 1) if tp <= hi]
+    labels.sort(key=lambda t: -t[0])
+    gap, ys = span * 0.045, []
+    for y, _, _ in labels:
+        ys.append(y if not ys else min(y, ys[-1] - gap))
+    right = len(df) + 0.8
+    for (y, text, col), ty in zip(labels, ys):
+        ax.text(right, ty, text, color=col, va="center", fontsize=8,
+                bbox=dict(boxstyle="round,pad=0.2", fc="#10141c", ec=col, lw=0.6))
+
+    ax.set_ylim(lo, hi)
+    ax.set_xlim(-1, len(df) + 16)
+    ax.tick_params(colors="#9e9e9e", labelsize=8)
+    for sp in ax.spines.values():
+        sp.set_color("#2a2f3a")
+    ax.grid(color="#1c212b", linewidth=0.5)
+    ax.set_xticks([])
+    ax.legend(loc="upper left", facecolor="#10141c", edgecolor="#2a2f3a", labelcolor="#cfd8dc", fontsize=8)
+    ax.set_title(f"{res['coin']}/USDT {tf} - {plan['style']} {plan['side']} | confidence {plan['conf']}/100",
+                 color="#eceff1", fontsize=11)
+    fig.tight_layout()
+    fig.savefig(path, facecolor=fig.get_facecolor())
+    plt.close(fig)
+
+
+def cmd_chart(chat_id, args):
+    if not args:
+        send("Usage: /chart BTC   (optional: /chart BTC swing | intraday | scalp)", chat_id)
+        return
+    coin = norm_coin(args[0])
+    want = args[1].lower() if len(args) > 1 else None
+    typing(chat_id)
+    res = analyze_coin(coin)
+    if "error" in res:
+        send("⚠️ " + res["error"], chat_id)
+        return
+    plan = res["primary"]
+    if want:
+        for p in res["plans"]:
+            if p["style"].lower() == want or p["entry_tf"] == want:
+                plan = p
+    path = f"/tmp/chart_{coin}.png"
+    try:
+        make_chart(res, plan, path)
+    except Exception as e:
+        traceback.print_exc()
+        send(f"⚠️ Could not draw the chart: {str(e)[:100]}", chat_id)
+        return
+    cap = (f"{coin}/USDT {plan['entry_tf']} | {plan['style']} {plan['side']} | conf {plan['conf']}/100\n"
+           f"Entry {fmt_price(plan['zone_lo'])}-{fmt_price(plan['zone_hi'])} | SL {fmt_price(plan['sl'])} | "
+           f"TP1 {fmt_price(plan['tps'][0])}")
+    send_photo(path, cap, chat_id, buttons=[[("📄 Full plan", f"entry:{coin}"), ("🌡 Heat map", f"heat:{coin}")]])
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+# ---------------- market alerts (not tied to any trade) ----------------
+
+def check_market_alerts(state):
+    alerts = state.setdefault("mkt_alerts", {})
+    now = time.time()
+    sent = 0
+
+    def once(key, ttl=6 * 3600):
+        if now - alerts.get(key, 0) < ttl:
+            return False
+        alerts[key] = now
+        return True
+
+    for coin in COINS:
+        if sent >= 4:
+            break
+        try:
+            df = get_df_cached(f"{coin}/USDT", "4h", 120, ttl=240)
+        except Exception:
+            continue
+        c = df.iloc[-2]
+        hh = df["high"].iloc[-22:-2].max()
+        ll = df["low"].iloc[-22:-2].min()
+        vavg = df["volume"].iloc[-22:-2].mean()
+        vr = c["volume"] / vavg if vavg else 0
+        key_t = int(c["time"])
+        if c["close"] > hh and vr >= 1.5 and once(f"brk:{coin}:{key_t}", 12 * 3600):
+            send_alert(f"📡 MARKET ALERT - {coin} BREAKOUT (4h)\n━━━━━━━━━━━━━━━━━━━━\n"
+                       f"A 4h candle closed above the 20-candle high {fmt_price(hh)} on {vr:.1f}x volume.\n"
+                       f"Close {fmt_price(c['close'])}. Retest of {fmt_price(hh)} holding = continuation.\nPlan: /entry {coin}")
+            sent += 1
+        elif c["close"] < ll and vr >= 1.5 and once(f"brd:{coin}:{key_t}", 12 * 3600):
+            send_alert(f"📡 MARKET ALERT - {coin} BREAKDOWN (4h)\n━━━━━━━━━━━━━━━━━━━━\n"
+                       f"A 4h candle closed below the 20-candle low {fmt_price(ll)} on {vr:.1f}x volume.\n"
+                       f"Close {fmt_price(c['close'])}. Failure to reclaim {fmt_price(ll)} = more downside.\nPlan: /entry {coin}")
+            sent += 1
+
+    for coin, dv in DERIV.items():
+        f = dv.get("funding")
+        if f is None or sent >= 5:
+            continue
+        if f >= 0.0008 and once(f"fund+:{coin}:{today_str()}", 20 * 3600):
+            send_alert(f"📡 MARKET ALERT - {coin} funding EXTREME POSITIVE ({f * 100:+.3f}%)\n"
+                       f"Longs are crowded and paying a lot. Higher risk of a long squeeze / pullback. Plan: /entry {coin}")
+            sent += 1
+        elif f <= -0.0008 and once(f"fund-:{coin}:{today_str()}", 20 * 3600):
+            send_alert(f"📡 MARKET ALERT - {coin} funding EXTREME NEGATIVE ({f * 100:+.3f}%)\n"
+                       f"Shorts are crowded. Higher risk of a short squeeze bounce. Plan: /entry {coin}")
+            sent += 1
+
+    v = FNG["value"]
+    if v is not None and (v <= 15 or v >= 85) and once(f"fng:{'low' if v <= 15 else 'high'}:{today_str()}", 20 * 3600):
+        send_alert(f"📡 MARKET ALERT - Fear & Greed at {v} ({FNG['label']})\n"
+                   + ("Extreme fear: historically near-capitulation zones - watch for reversals, but do not catch knives blindly."
+                      if v <= 15 else "Extreme greed: crowded optimism - tighten risk, avoid chasing."))
+
+
+# ---------------- weekly outlook ----------------
+
+def format_outlook():
+    L = [f"🗓 WEEKLY OUTLOOK - {utc_dt(time.time()).strftime('%a %d %b %Y')}", "━━━━━━━━━━━━━━━━━━━━"]
+    try:
+        d1 = tf_snapshot(get_df_cached("BTC/USDT", "1d", 300, ttl=600))
+        h4 = tf_snapshot(get_df_cached("BTC/USDT", "4h", 300, ttl=600))
+        try:
+            w1 = tf_snapshot(get_df_cached("BTC/USDT", "1w", 150, ttl=3600))
+        except Exception:
+            w1 = None
+    except Exception:
+        return "Could not load BTC data for the outlook right now."
+    price = d1["price"]
+    L.append(f"₿ BTC {fmt_price(price)}")
+    for name, s in (("Weekly", w1), ("Daily", d1), ("4h", h4)):
+        if s:
+            L.append(f"{name:<7}{trend_icon(s['label'])} {s['label']} ({s['bias']:+.1f}) | RSI {s['rsi']:.0f} | {s['structure']}")
+
+    lv = [x["price"] for x in d1["levels"] + h4["levels"]]
+    up = sorted({round(p, 2) for p in lv if p > price * 1.002})[:3]
+    dn = sorted({round(p, 2) for p in lv if p < price * 0.998}, reverse=True)[:3]
+    L += ["", "🧱 KEY LEVELS", "Resistance: " + (" | ".join(fmt_price(x) for x in up) or "none (price discovery)"),
+          "Support:    " + (" | ".join(fmt_price(x) for x in dn) or "none")]
+    if up and dn:
+        L += ["", "📐 SCENARIOS",
+              f"🟢 Bull: daily close above {fmt_price(up[0])} -> targets " + " / ".join(fmt_price(x) for x in up[1:3] or [up[0] * 1.03]),
+              f"🔴 Bear: daily close below {fmt_price(dn[0])} -> targets " + " / ".join(fmt_price(x) for x in dn[1:3] or [dn[0] * 0.97]),
+              f"⚪ Base case: range {fmt_price(dn[0])} - {fmt_price(up[0])} until one side breaks on volume."]
+    evs = upcoming(EVENTS, min_impact=2, days=7, include_recent=False)
+    L += ["", "📅 EVENTS THIS WEEK"]
+    for e in evs[:8]:
+        L.append(f"{IMPACT_ICON[e['impact']]} {utc_dt(e['ts']).strftime('%a %d %b %H:%M')} UTC - {e['title']} (in {fmt_countdown(e['ts'] - time.time(), False)})")
+    if not evs:
+        L.append("No medium/high-impact events.")
+    L += ["", "Rule of thumb: trade smaller in the 30 minutes around the red events. Live clock: /timer"]
+    return "\n".join(L)
+
+
+# ============================================================
 # TELEGRAM COMMANDS
 # ============================================================
 
@@ -2686,8 +3407,16 @@ RT_STATUS = {"last_scan": 0, "coins_ok": 0, "scan_secs": 0.0}
 HELP_TEXT = (
     "🤖 COMMANDS\n"
     "━━━━━━━━━━━━━━━━━━━━\n"
+    "👇 Easiest: use the BUTTONS at the bottom (send /menu if you can't see them).\n\n"
     "/entry BTC  - exact entry zone, timeframe, SL, targets + why (works for ANY OKX coin)\n"
     "   (you can also just type a ticker like  sol)\n"
+    "/chart BTC  - picture of the plan: candles, entry zone, SL, targets\n"
+    "/heat BTC   - trend heat map across 15m / 1h / 4h / 1d / 1w\n"
+    "/compare SOL ETH - side by side, which setup is better (2-4 coins)\n"
+    "/market     - market overview: BTC trend, dominance, breadth, funding, risk-on/off\n"
+    "/sectors    - which sectors (L1, memes, AI, DeFi...) are leading\n"
+    "/backtest BTC 1h - did the rules work in the past? (/backtest all 1h for every coin)\n"
+    "/outlook    - weekly outlook: levels, bull/bear scenarios, events\n"
     "/spot       - best coins to buy in SPOT now (3-tranche buy plan)\n"
     "/events     - all events for the next 30 days  (/events 7 = 7 days, /events all = incl. minor)\n"
     "/next       - next event with details\n"
@@ -2700,11 +3429,19 @@ HELP_TEXT = (
     "/digest     - morning digest now\n"
     "/status     - bot health\n"
     "/coins      - coins watched for live signals\n\n"
-    f"Times: UTC + {LOCAL_TZ_NAME}. Signals only - the bot never trades."
+    "Market alerts (range breakouts, extreme funding, extreme fear/greed) arrive automatically.\n"
+    f"Times: UTC + {LOCAL_TZ_NAME}. Analysis only - the bot never trades."
 )
 
 BOT_COMMANDS = [
     ("entry", "Exact entry plan for a coin, e.g. /entry BTC"),
+    ("chart", "Chart of the plan, e.g. /chart BTC"),
+    ("heat", "Multi-timeframe heat map"),
+    ("compare", "Compare coins, e.g. /compare SOL ETH"),
+    ("market", "Market overview + risk-on/off"),
+    ("sectors", "Sector strength"),
+    ("backtest", "Back-test the rules"),
+    ("outlook", "Weekly outlook"),
     ("spot", "Best coins to buy in spot now"),
     ("events", "Events for the next 30 days"),
     ("next", "Next event + countdown"),
@@ -2715,8 +3452,38 @@ BOT_COMMANDS = [
     ("addevent", "Add your own event"),
     ("digest", "Morning digest now"),
     ("status", "Bot health"),
+    ("menu", "Show the button menu"),
     ("help", "All commands"),
 ]
+
+
+# Button label (letters only, lower-case) -> action
+MENU_ACTIONS = {
+    "market": "/market", "events": "/events", "timer": "/timer", "spot": "/spot",
+    "sectors": "/sectors", "outlook": "/outlook", "signals": "/signals", "stats": "/stats",
+    "help": "/help", "menu": "/menu", "entry plan": "pick:entry", "compare": "pick:compare",
+    "backtest": "pick:backtest",
+}
+
+
+def coin_rows(action, per_row=4, exclude=None, extra=None):
+    coins = [c for c in COINS if c != exclude]
+    rows = [[(c, f"{action}:{c}") for c in coins[i:i + per_row]] for i in range(0, len(coins), per_row)]
+    if extra:
+        rows.append(extra)
+    return rows
+
+
+def show_picker(chat_id, kind):
+    if kind == "entry":
+        send("🔎 Which coin? Tap one - or just type any ticker (e.g. ARB).", chat_id,
+             buttons=coin_rows("entry"))
+    elif kind == "compare":
+        send("⚖️ Compare - pick the FIRST coin (then you pick the second):", chat_id,
+             buttons=coin_rows("cmpa"))
+    elif kind == "backtest":
+        send("🧪 Back-test which coin? (1h timeframe)", chat_id,
+             buttons=coin_rows("backtest", extra=[("📊 ALL coins", "backtest:ALL")]))
 
 
 def typing(chat_id):
@@ -2734,7 +3501,9 @@ def cmd_entry(chat_id, args):
     if "error" in res:
         send("⚠️ " + res["error"], chat_id)
         return
-    send(format_analysis(res), chat_id)
+    send(format_analysis(res), chat_id,
+         buttons=[[("📈 Chart", f"chart:{coin}"), ("🌡 Heat map", f"heat:{coin}")],
+                  [("🧪 Backtest", f"backtest:{coin}"), ("🔄 Refresh", f"entry:{coin}")]])
 
 
 def cmd_spot(chat_id, args):
@@ -2746,7 +3515,9 @@ def cmd_spot(chat_id, args):
     if not data["rows"]:
         send("⚠️ Could not load market data right now. Try again in a minute.", chat_id)
         return
-    send(format_spot(data, top=5), chat_id)
+    picks = [r for r in data["rows"] if r["action"] in ("BUY", "WAIT")][:3] or data["rows"][:3]
+    send(format_spot(data, top=5), chat_id,
+         buttons=[[(f"🔎 {r['coin']}", f"entry:{r['coin']}") for r in picks]] if picks else None)
 
 
 def cmd_events(chat_id, args):
@@ -2848,6 +3619,13 @@ def handle_command(state, chat_id, text):
     text = (text or "").strip()
     if not text:
         return
+    key = re.sub(r"[^A-Za-z ]", "", text).strip().lower()      # tolerant to emoji / spacing
+    if not text.startswith("/") and key in MENU_ACTIONS:
+        action = MENU_ACTIONS[key]
+        if action.startswith("pick:"):
+            show_picker(chat_id, action.split(":")[1])
+            return
+        text = action
     if text.startswith("/"):
         parts = text.split()
         cmd = parts[0][1:].split("@")[0].lower()
@@ -2858,8 +3636,11 @@ def handle_command(state, chat_id, text):
         return
 
     try:
-        if cmd in ("start", "help"):
-            send(HELP_TEXT, chat_id)
+        if cmd in ("start", "menu"):
+            send("👇 Use the buttons below - no typing needed. Tap 🔎 Entry plan, pick a coin, done.\n"
+                 "(You can also type any coin ticker, e.g. SOL.)", chat_id, markup=menu_markup())
+        elif cmd == "help":
+            send(HELP_TEXT, chat_id, markup=menu_markup())
         elif cmd in ("entry", "analyze", "analyse", "plan", "a"):
             cmd_entry(chat_id, args)
         elif cmd in ("spot", "buy"):
@@ -2875,7 +3656,7 @@ def handle_command(state, chat_id, text):
             send(format_active(state), chat_id)
         elif cmd in ("stats", "report"):
             cmd_stats(state, chat_id, args)
-        elif cmd in ("fng", "market"):
+        elif cmd == "fng":
             cmd_fng(chat_id)
         elif cmd == "addevent":
             cmd_addevent(state, chat_id, args)
@@ -2885,6 +3666,29 @@ def handle_command(state, chat_id, text):
             send_morning_digest(state, chat_id)
         elif cmd == "status":
             cmd_status(state, chat_id)
+        elif cmd == "chart":
+            cmd_chart(chat_id, args)
+        elif cmd in ("heat", "heatmap"):
+            if not args:
+                send("Usage: /heat BTC", chat_id)
+            else:
+                typing(chat_id)
+                send(format_heat(args[0]), chat_id, buttons=[[("🔎 Entry plan", f"entry:{norm_coin(args[0])}"),
+                                                              ("📈 Chart", f"chart:{norm_coin(args[0])}")]])
+        elif cmd in ("compare", "vs"):
+            cmd_compare(chat_id, args)
+        elif cmd == "market":
+            typing(chat_id)
+            send("🔎 Reading the market (up to 60 s the first time) ...", chat_id, silent=True)
+            send(format_market(), chat_id)
+        elif cmd == "sectors":
+            typing(chat_id)
+            send(format_sectors(), chat_id)
+        elif cmd in ("backtest", "bt"):
+            cmd_backtest(chat_id, args)
+        elif cmd == "outlook":
+            typing(chat_id)
+            send(format_outlook(), chat_id)
         elif cmd == "coins":
             send("Live-signal watchlist: " + ", ".join(COINS) + "\n/entry works for any OKX coin.", chat_id)
     except Exception as e:
@@ -2896,11 +3700,32 @@ def process_updates(state):
     if not TOKEN:
         return
     j = tg("getUpdates", {"offset": state.get("tg_offset", 0), "timeout": 0,
-                          "allowed_updates": json.dumps(["message"])}, timeout=10, retries=0)
+                          "allowed_updates": json.dumps(["message", "callback_query"])}, timeout=10, retries=0)
     if not j or not j.get("ok"):
         return
     for u in j.get("result", []):
         state["tg_offset"] = u["update_id"] + 1
+        cb = u.get("callback_query")
+        if cb:                                             # inline button pressed
+            cchat = str(((cb.get("message") or {}).get("chat") or {}).get("id", ""))
+            tg("answerCallbackQuery", {"callback_query_id": cb.get("id")}, retries=0, timeout=5)
+            if CHAT_ID and cchat != str(CHAT_ID):
+                continue
+            parts = (cb.get("data") or "").split(":")
+            action, cargs = parts[0], parts[1:]
+            if not cargs or not all(re.fullmatch(r"[A-Z0-9]{1,12}", a) for a in cargs):
+                continue
+            if action in ("entry", "chart", "heat") and len(cargs) == 1:
+                handle_command(state, cchat, f"/{action} {cargs[0]}")
+            elif action == "backtest" and len(cargs) == 1:
+                handle_command(state, cchat, "/backtest all 1h" if cargs[0] == "ALL" else f"/backtest {cargs[0]} 1h")
+            elif action == "cmpa" and len(cargs) == 1:
+                send(f"⚖️ {cargs[0]} vs ? - pick the second coin:", cchat,
+                     buttons=coin_rows("cmp:" + cargs[0], exclude=cargs[0]))
+            elif action == "cmp" and len(cargs) == 2:
+                handle_command(state, cchat, f"/compare {cargs[0]} {cargs[1]}")
+            save_state(state)
+            continue
         msg = u.get("message") or {}
         chat = str((msg.get("chat") or {}).get("id", ""))
         if CHAT_ID and chat != str(CHAT_ID):
@@ -3025,12 +3850,15 @@ def main():
         f"Events loaded: {len(EVENTS)} (next {EVENT_DAYS} days) | live clock: /timer\n"
         f"Next events:\n{nxt_txt}\n\n"
         f"Active signals restored: {len(state['active'])}\n"
-        "Try:  /entry BTC   /spot   /events   /help\n"
-        "❌ Signals only - no orders placed"
+        "Try:  /entry BTC   /chart BTC   /market   /spot   /events   /help\n"
+        "❌ Analysis only - no orders placed\n"
+        "👇 Menu buttons are at the bottom of the chat (send /menu if hidden)",
+        markup=menu_markup(),
     )
 
     start = time.time()
-    rt = {"scan": 0, "deriv": 0, "fng": time.time(), "htf": 0, "save": 0, "remind": 0}
+    rt = {"scan": 0, "deriv": 0, "fng": time.time(), "htf": 0, "save": 0, "remind": 0,
+          "mkt": time.time() - MARKET_ALERT_INTERVAL + 90}
 
     while time.time() - start < RUN_SECONDS:
         loop_start = time.time()
@@ -3056,7 +3884,17 @@ def main():
             traceback.print_exc()
 
         try:
+            if loop_start - rt["mkt"] >= MARKET_ALERT_INTERVAL:
+                rt["mkt"] = loop_start
+                check_market_alerts(state)
+        except Exception:
+            traceback.print_exc()
+
+        try:
             utc_now = datetime.now(timezone.utc)
+            if utc_now.weekday() == 6 and utc_now.hour >= MORNING_HOUR_UTC and state.get("last_outlook") != today_str():
+                state["last_outlook"] = today_str()
+                send(format_outlook())
             if utc_now.hour >= MORNING_HOUR_UTC and state.get("last_morning") != today_str():
                 state["last_morning"] = today_str()
                 send_morning_digest(state)
