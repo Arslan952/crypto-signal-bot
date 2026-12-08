@@ -38,6 +38,8 @@ jobs:
           LOCAL_TZ: "Asia/Karachi"
           # optional tuning: how often the live clock message refreshes (seconds)
           BOARD_EDIT_SEC: "20"
+          # optional - no-sound alerts during these local hours (example: 2 to 7 am)
+          QUIET_HOURS: "2-7"
         run: python news_bot.py
 
       - name: Save state
