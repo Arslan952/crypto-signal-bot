@@ -1,0 +1,13 @@
+{
+  "MIN_SCORE": 6,
+  "MIN_SCORE_GAP": 2,
+  "LONG_EXTRA_SCORE": 0,
+  "SHORT_EXTRA_SCORE": 0,
+  "TP1_R": 1.5,
+  "TP2_R": 3.0,
+  "MIN_STOP_PCT": 0.006,
+  "MAX_STOP_PCT": 0.04,
+  "MAX_EXTENDED_1H": 8.0,
+  "BTC_BLOCK_1H": 1.5,
+  "COOLDOWN_MIN": 90
+}

@@ -32,6 +32,8 @@ import numpy as np
 import pandas as pd
 import requests
 
+from strategy import load_strategy
+
 
 # ============================================================
 # CONFIGURATION
@@ -149,6 +151,13 @@ RSS_FEEDS = [
 STABLES = {"USDT", "USDC", "DAI", "FDUSD", "TUSD", "USDP", "PYUSD", "USDG", "USDE",
            "USDD", "EURT", "EUR", "GUSD", "BUSD", "USTC", "XAUT", "PAXG", "USD1"}
 WRAPPED = {"WBTC", "WETH", "STETH", "WSTETH", "WEETH", "BTCB", "CBBTC", "CBETH", "RETH"}
+
+# ---- Self-improvement ----
+# Extra score needed per side (0 = same rules for both). strategy.json overrides
+# the signal settings above; improve.py changes that file once a day.
+LONG_EXTRA_SCORE = 0
+SHORT_EXTRA_SCORE = 0
+globals().update(load_strategy())
 
 START_TS = time.time()
 
@@ -2491,13 +2500,14 @@ def r_of(t):
     if t.get("r") is not None:
         return t["r"]
     reason = t.get("reason")
+    tp1_r, tp2_r = t.get("tp1_r", TP1_R), t.get("tp2_r", TP2_R)
     if reason == "SL":
         return -1.0
     if reason == "BE":
-        return 0.5 * TP1_R
+        return 0.5 * tp1_r
     if reason == "TP2":
-        return 0.5 * TP1_R + 0.5 * TP2_R
-    return 0.5 * TP1_R if t.get("tp1_hit") else 0.0          # EXPIRED
+        return 0.5 * tp1_r + 0.5 * tp2_r
+    return 0.5 * tp1_r if t.get("tp1_hit") else 0.0          # EXPIRED
 
 
 def perf_stats(closed):
@@ -2540,9 +2550,9 @@ def evaluate_coin(state, coin, m, df, btc_1h):
     long_s, long_w, long_news = score_side(coin, m, 1, news, deriv, btc_1h, htf)
     short_s, short_w, short_news = score_side(coin, m, -1, news, deriv, btc_1h, htf)
 
-    if long_s >= MIN_SCORE and long_s >= short_s + MIN_SCORE_GAP:
+    if long_s >= MIN_SCORE + LONG_EXTRA_SCORE and long_s >= short_s + MIN_SCORE_GAP:
         side, score, why, news_aligned, d = "LONG", long_s, long_w, long_news, 1
-    elif short_s >= MIN_SCORE and short_s >= long_s + MIN_SCORE_GAP:
+    elif short_s >= MIN_SCORE + SHORT_EXTRA_SCORE and short_s >= long_s + MIN_SCORE_GAP:
         side, score, why, news_aligned, d = "SHORT", short_s, short_w, short_news, -1
     else:
         return
@@ -2596,6 +2606,7 @@ def send_signal(state, coin, side, score, why, m, df, news, deriv, btc_1h):
     state["active"].append({
         "id": sid, "coin": coin, "side": side, "entry": entry,
         "sl": sl, "tp1": tp1, "tp2": tp2, "tp1_hit": False,
+        "tp1_r": TP1_R, "tp2_r": TP2_R,
         "opened_ts": time.time(), "last_checked": int(df.iloc[-1]["time"]),
     })
     state["cooldown"][f"{coin}:{side}"] = time.time() + COOLDOWN_MIN * 60
@@ -2694,6 +2705,7 @@ def close_signal(state, s, reason):
     rec = {
         "id": s["id"], "coin": s["coin"], "side": s["side"],
         "reason": reason, "tp1_hit": s["tp1_hit"], "closed_ts": time.time(),
+        "tp1_r": s.get("tp1_r", TP1_R), "tp2_r": s.get("tp2_r", TP2_R),
     }
     rec["r"] = r_of(rec)
     state["closed"].append(rec)
